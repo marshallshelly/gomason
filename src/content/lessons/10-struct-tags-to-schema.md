@@ -214,6 +214,24 @@ merged** — the tag wins where it is explicit, and the Go type fills the rest,
 which is why `Price float64` with `po:"price"` still becomes a numeric column
 and why a `*string` is nullable without you writing `null` anywhere.
 
+## The embedded field
+
+Course 03 left you a question: if `User` embeds a `Model` that holds `ID`, is
+`ID` a column? This ORM says yes, the way Go itself answers. The compiler
+promotes `Model`'s fields to `User`, so the parser walks into an untagged
+embedded struct and takes its columns in place, in declaration order. Reading
+and writing need nothing extra, because `FieldByName("ID")` already finds a
+promoted field.
+
+Two cases are refused rather than guessed at. Embedding `*Model` is an error:
+an insert reads every column through that pointer, and a nil one panics. And a
+tagged embedded field (`` Model `po:"model,jsonb"` ``) stays one column, because
+the tag says so.
+
+For several releases the parser simply skipped embedded fields. A model built
+on a shared base struct lost every base column, and nothing said so: the table
+was created, just without them.
+
 ## Build something
 
 Write the parser this course has been circling:

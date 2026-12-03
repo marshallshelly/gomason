@@ -111,6 +111,13 @@ if you pass `parser.ParseComments`. And **`f.Names` is a slice**, because
 `A, B string` is one field with two names, while an embedded field has none at
 all.
 
+That nameless field is where source parsing runs out of road. Reflection sees
+an embedded struct's fields however it was declared. The AST shows only a name,
+`Model` or `base.Model`. The loader therefore parses every file before building
+any table, so a base struct in another file of the same package resolves. One
+from another package would mean loading that package too, so the loader stops
+with an error naming it. Losing those columns silently is the worse failure.
+
 ## Predict: what is in f.Tag.Value?
 
 You have the tag. Compare it to what reflection gives for the same struct:

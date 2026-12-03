@@ -306,9 +306,9 @@ hb := NewWhereBuilderWithStart(paramNum)
 paramNum += len(havingArgs)
 ```
 
-That is `buildSelectSQL`, and it is shared by **all eight builders** — the four
-pool ones and the four `Tx` ones, behind a three-method `queryExecutor`
-interface that course 05's lesson on small interfaces would recognise.
+That is `buildSelectSQL`, and every query goes through it, on a pool or inside a
+transaction alike, behind a small `DB` interface that course 05's lesson on
+small interfaces would recognise.
 
 They were separate once, each carrying its own copy of the `ToSQL` body, and
 they drifted: the transaction path silently lost `LATERAL` join support for

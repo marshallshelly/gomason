@@ -220,33 +220,29 @@ The wrong answer is to write every builder twice. **This ORM did exactly that**,
 and the two copies drifted until the transaction path silently lost `LATERAL`
 join support for several releases.
 
-The right answer is course 05's lesson. Write down the three methods you
-actually use:
+The right answer is course 05's lesson. Write down the methods you actually
+use, with the exact signatures pgx already has:
 
 ```go
-type queryExecutor interface {
+type DB interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-	Exec(ctx context.Context, sql string, args ...any) (int64, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
 ```
 
-`*pgxpool.Pool` satisfies that already. `pgx.Tx` does not quite — its `Exec`
-returns a `CommandTag` rather than a count — so a six-line adapter closes the
-gap:
+`*pgxpool.Pool`, `*pgx.Conn` and `pgx.Tx` all satisfy it without a line of
+glue, so `Select[User](pool)` and `Select[User](tx)` are the same function.
+Four builders, one execution path, and no way for them to diverge again.
 
-```go
-type txExecutor struct{ tx pgx.Tx }
-
-func (t txExecutor) Exec(ctx context.Context, sql string, args ...any) (int64, error) {
-	tag, err := t.tx.Exec(ctx, sql, args...)
-	return tag.RowsAffected(), err
-}
-```
-
-Three methods, defined by the consumer, with a tiny adapter for the type that
-does not fit. Eight builders, one execution path, and no way for them to diverge
-again.
+**Copy the signatures; don't improve them.** This ORM once declared `Exec` as
+returning a plain `int64` count, which looks tidier. `pgx.Tx` returns a
+`CommandTag`, so the nicer signature needed an adapter type, then a wrapper type
+around the pool, then a transaction type to carry them, and a second set of
+builder functions to accept it: hundreds of lines whose only job was to undo
+one cosmetic choice. Calling `tag.RowsAffected()` at the one place that needs a
+count deleted all of it.
 
 ## Transactions
 
@@ -257,7 +253,7 @@ if err != nil {
 }
 defer tx.Rollback(ctx)
 
-if _, err := builder.TxInsert[User](tx).Values(u).ExecReturning(); err != nil {
+if _, err := builder.Insert[User](tx).Values(u).ExecReturning(ctx); err != nil {
 	return err
 }
 
@@ -300,7 +296,7 @@ batch.Queue(profilesSQL, userIDs).Query(func(rows pgx.Rows) error {
 batch.Queue(postsSQL, userIDs).Query(func(rows pgx.Rows) error {
 	// scan and assign posts
 })
-if err := exec.SendBatch(ctx, batch).Close(); err != nil {
+if err := db.SendBatch(ctx, batch).Close(); err != nil {
 	return err
 }
 // posts are loaded: queue comments on their IDs, send the next batch
@@ -489,8 +485,8 @@ func (q *SelectQuery[T]) All(ctx context.Context) ([]T, error)
 ```
 
 It calls `ToSQL`, runs the query, scans each row into a `T` using the registry's
-column order, and returns `[]T`. Take a `queryExecutor` rather than a
-`*pgxpool.Pool`, so a transaction works without a second implementation.
+column order, and returns `[]T`. Take a `DB` rather than a `*pgxpool.Pool`, so a
+transaction works without a second implementation.
 
 Then write the test that matters. Not "does it return rows" — this one:
 

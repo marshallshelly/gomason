@@ -277,7 +277,7 @@ an `ast.Expr` with `astTypeName`, `astNullable` and `astInferPGType`. Both then
 call the *same* `BuildColumn`. Adding a tag option means editing one function.
 
 That is the same answer as course 10's `splitTag` and course 13's
-`queryExecutor`: when two things must agree, do not write them twice — give
+`DB` interface: when two things must agree, do not write them twice — give
 them one implementation and one narrow seam.
 
 ## The test that keeps them honest

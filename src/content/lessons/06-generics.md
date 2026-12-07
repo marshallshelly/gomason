@@ -296,11 +296,29 @@ That is your `Query[T]`. Until Go 1.27 it was not a style choice at all — the
 language forced it, as the error above showed, and that is why the ORM ships the
 package-function form.
 
-Generic methods now make `qb.Select[User]()` expressible, and it is a genuinely
-nicer call site. But an established library changing shape is a breaking change
-for every caller, so "the language now allows it" and "we should do it" are
-different questions. Worth knowing the constraint moved; worth being unhurried
-about acting on it.
+Generic methods now make `qb.Select[User]()` expressible, but only if `qb` is a
+type the ORM owns. The ORM's builders take pgx's own pool or transaction, which
+it can't add methods to, so that call site would cost a wrapper around every
+connection. The package function stays.
+
+Where a generic method does earn its place is a method that has to return a
+*different* instantiation. A query for `User` that should fill a smaller struct
+needs a second type parameter, and a method can now introduce one:
+
+```go
+func (q *SelectQuery[T]) Into[U any]() *SelectQuery[U] {
+	p := SelectQuery[U](*q)
+	// ...select only the columns U has...
+	return &p
+}
+
+cards, err := builder.Select[User](qb).Where(...).Into[UserCard]().All(ctx)
+```
+
+`SelectQuery[U](*q)` is an ordinary conversion: no field of the struct mentions
+`T`, so both instantiations have the same underlying type. Before 1.27 the same
+feature would have been a function with two type parameters wrapped around the
+whole chain.
 
 The payoff is the last line: `All` returns `([]T, error)`, so
 

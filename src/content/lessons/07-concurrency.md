@@ -323,22 +323,22 @@ stops too.
 
 Course 08 shows that reflection is expensive, so the ORM reads a struct's shape
 once and caches it. That cache is read by every query, from every goroutine. The
-real struct:
+real one:
 
 ```go
-type Registry struct {
+var (
 	mu     sync.RWMutex
-	parser *schema.Parser
-	tables map[reflect.Type]*schema.TableMetadata
-	names  map[string]*schema.TableMetadata
-}
+	tables = map[reflect.Type]*schema.TableMetadata{}
+	names  = map[string]*schema.TableMetadata{}
+)
 ```
 
 Two maps, one lock, `mu` directly above what it guards — the thing you just
 built.
 
 It is an `RWMutex` rather than a `Mutex` for a measurable reason: the registry
-takes **eight read locks to three write locks**. Writes happen once per model,
+takes **four read locks to three write locks**, and the read path is the one
+every query takes. Writes happen once per model,
 the first time it is seen; reads happen on every query, forever. Readers must not
 block each other or the lock becomes the bottleneck of the whole ORM.
 

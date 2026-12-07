@@ -227,13 +227,18 @@ want identity here, not shape.
 The real registry, with everything above in it:
 
 ```go
-type Registry struct {
+var (
 	mu     sync.RWMutex
-	parser *schema.Parser
-	tables map[reflect.Type]*schema.TableMetadata
-	names  map[string]*schema.TableMetadata
-}
+	tables = map[reflect.Type]*schema.TableMetadata{}
+	names  = map[string]*schema.TableMetadata{}
+)
+
+func GetOrRegister(model any) (*schema.TableMetadata, error)
 ```
+
+There is no `Registry` type. Every query builder used the one global registry,
+so a type with a constructor only added a step; package functions over one
+mutex-guarded pair of maps say the same thing with less to explain.
 
 **Two maps, deliberately.** `tables` is keyed by `reflect.Type` for the query
 builders, which always have a `T`. `names` is keyed by table name for the
@@ -242,8 +247,8 @@ the collision you just measured — two models that resolve to the same table na
 would overwrite each other — and the ORM does not guard it, on the grounds that
 two tables with one name is already broken.
 
-The lock ratio is the giveaway about what this package is for: **eight `RLock`
-sites to three `Lock` sites.** Writes happen once per model, ever. Reads happen
+The lock ratio is the giveaway about what this package is for: **four `RLock`
+sites to three `Lock` sites**, and the read path is the one every query takes. Writes happen once per model, ever. Reads happen
 on every query, forever.
 
 ## Build something

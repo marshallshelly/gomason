@@ -8,13 +8,27 @@ topics:
   - methods
   - pointer vs value receivers
   - composition
-minutes: 40
+minutes: 45
 draft: false
 ---
 
-There is one decision in this course that you will get wrong at least once in
-real code, and it fails silently. We are going to trigger it deliberately in the
-next three minutes so you recognise it later.
+Imagine you want the ORM to count how many queries it has run.
+
+You write a tiny counter type with an `Inc` method. You call it three times, then
+print the count.
+
+It says zero.
+
+No error from the compiler. No warning from `go vet`. Just the wrong number.
+
+Where did the three increments go?
+
+By the end of this course, you'll know, and you'll know the rule that stops it
+happening. It's the one decision here you'll still get wrong at least once in
+real code, so we're going to trigger it on purpose, right now, while it's easy to
+recognise.
+
+## Understanding the problem
 
 Open your `greet` module and put this in `main.go`:
 
@@ -40,7 +54,10 @@ func main() {
 }
 ```
 
-**Predict the number before you run it.** Three calls to `Inc`.
+`type Counter struct` declares a **struct**: a type made of named fields. Here
+there's just one, `n`.
+
+Three calls to `Inc`. **Predict the number before you run it.**
 
 ```bash
 go run .
@@ -50,16 +67,23 @@ go run .
 0
 ```
 
-Not three. Not a crash. Zero — and no warning from the compiler or from `go vet`.
+Not three. Not a crash. Zero. And `go vet ./...` prints nothing at all.
 
-## The receiver
+Why?
 
-That `(c Counter)` before the function name is the **receiver**, and it makes
-`Inc` a method on `Counter`. It is an ordinary parameter with an unusual
-position, which means the usual rule applies: **Go passes it by value.** Each
-call got its own copy of the counter, incremented it, and threw it away.
+That `(c Counter)` before the function name is the **receiver**. It makes `Inc`
+a **method** on `Counter`: a function you call with a dot, as `c.Inc()`.
 
-Change one character — add a `*`:
+But a receiver is just a parameter in an unusual position, so the usual rule
+applies: **Go passes it by value.** Each call got its own copy of the counter,
+incremented the copy, and threw it away.
+
+It's course 02's copying rule. A struct is copied field by field, and so is a
+receiver.
+
+## Pointer receivers
+
+Let's change one character. Add a `*`:
 
 ```go
 func (c *Counter) Inc() {
@@ -71,31 +95,77 @@ func (c *Counter) Inc() {
 3
 ```
 
-A pointer receiver gets the address, so the method mutates the original.
+That's a **pointer receiver**. `Inc` now gets the address of the counter instead
+of a copy, so `c.n++` changes the original.
 
-Notice what you did *not* have to write: no `(&c).Inc()`, no `c->n`. Go
-automatically takes the address of an addressable value when you call a
-pointer-method on it, and automatically dereferences when you call a
-value-method on a pointer. The call site looks identical either way — which is
-exactly why the bug above is so easy to ship.
+Notice what we didn't have to change. The calls are still `c.Inc()`, not
+`(&c).Inc()`.
 
-### The rule
+Let's understand what's happening:
 
-Pick a receiver with these, in order:
+- When you call a pointer method on a variable, Go takes its address for you.
+- When you call a value method on a pointer, Go follows the pointer for you.
+- So the call looks exactly the same either way.
 
-1. **Does the method modify the receiver?** Then it must be a pointer. No choice.
-2. **Is the struct large, or does it contain a mutex?** Pointer — copying is
-   wasteful, and copying a mutex is a bug that `go vet` will report.
-3. **Otherwise, be consistent.** If any method on the type needs a pointer, use
-   pointers for all of them. Mixed receivers on one type confuse readers and
-   interact badly with interfaces in course 05.
+That's convenient, and it's also why the bug above is so easy to ship. **Nothing
+at the call site tells you whether a method works on a copy.**
 
-In practice most types end up with pointer receivers. Value receivers are for
-small immutable things — a `Point`, a `Duration`, a wrapper around a string.
+### Choosing a receiver
 
-## Your turn
+Ask these questions, in order:
 
-Here is a method chain that silently loses data. Type it and run it:
+1. **Does the method change the receiver?** Then it must be a pointer. There's
+   no choice.
+2. **Is the struct large, or does it contain a mutex?** Use a pointer. Copying a
+   large struct is wasteful, and copying a mutex is a bug.
+3. **Otherwise, be consistent.** If any method on the type needs a pointer, give
+   them all pointers. Mixed receivers confuse readers, and they behave
+   differently with interfaces in course 05.
+
+Rule 2 is the one `go vet` can check for you. A **mutex** is a lock that stops
+two parts of a program changing the same data at once (course 07). Let's give a
+type one and a value receiver:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+type Table struct {
+	mu      sync.Mutex
+	Name    string
+	Columns []string
+}
+
+func (t Table) ColumnNames() []string {
+	return t.Columns
+}
+
+func main() {
+	var t Table
+	fmt.Println(t.ColumnNames())
+}
+```
+
+It runs. But let's vet it:
+
+```text
+main.go:14:9: ColumnNames passes lock by value: example.com/greet.Table contains sync.Mutex
+```
+
+Each call would lock its own copy of the mutex, which protects nothing.
+
+In practice, most types end up with pointer receivers. Value receivers are for
+small things that never change once made: a point, a duration, a wrapper around
+a string.
+
+## Your turn: fix a query chain
+
+Here's a method chain that loses data. It's the start of a query builder. Type it
+and run it:
 
 ```go
 type Query struct {
@@ -120,22 +190,30 @@ func main() {
 []
 ```
 
-Fix it so both conditions land. There are **two** different fixes — one changes
-the receiver, the other changes the call site. Find both, then decide which one
-the ORM's query builder should use, given that you want to write
-`Select[User](db).Where(...).Limit(10)` as a single chain.
+Both conditions vanished.
+
+Fix it so both conditions land. There are **two** different fixes: one changes
+the call site, the other changes the receiver. Find both, then decide which one
+the ORM should use, given that you want to write
+`Select[User](db).Where(...).Limit(10)` as one chain.
 
 <details>
-<summary>Once you have tried both</summary>
+<summary>Compare with yours</summary>
 
-The call-site fix keeps value receivers and reassigns:
+The call-site fix keeps the value receiver and keeps what `Where` returns:
 
 ```go
+q := Query{table: "users"}
 q = q.Where("age > 18")
 q = q.Where("active = true")
+fmt.Println(q.where)
 ```
 
-The receiver fix uses a pointer and returns it so calls can chain:
+```text
+[age > 18 active = true]
+```
+
+The receiver fix uses a pointer, and returns it so calls can chain:
 
 ```go
 func (q *Query) Where(cond string) *Query {
@@ -145,19 +223,35 @@ func (q *Query) Where(cond string) *Query {
 ```
 
 ```go
+q := &Query{table: "users"}
 q.Where("age > 18").Where("active = true")
+fmt.Println(q.where)
 ```
 
-The ORM uses the second. Every builder method returns `*SelectQuery[T]` so the
-chain accumulates state in one object. Had they been value receivers, the builder
-would discard every clause exactly like `Counter.Inc` — and produce a query that
-runs fine and returns the wrong rows.
+```text
+[age > 18 active = true]
+```
+
+Both work. The ORM uses the second.
+
+Why?
+
+With the pointer, every method in the chain changes one shared query and hands
+back the same pointer. With value receivers, every caller would have to remember
+to reassign, and anyone who forgot would get a query that runs fine and returns
+the wrong rows, exactly like `Counter.Inc`.
 
 </details>
 
 ## Composition, not inheritance
 
-Go has no `extends`. You **embed** a type by declaring it with no field name:
+Now let's give a model some shared fields. Most tables need an ID and a creation
+time, and we don't want to type them into every struct.
+
+In many languages, you'd reach for a base class and `extends`. Go has neither.
+
+Instead, you **embed** a type: you declare it inside a struct with no field
+name.
 
 ```go
 type Model struct {
@@ -173,6 +267,8 @@ type User struct {
 }
 ```
 
+Let's make a user: `u := User{Model: Model{ID: 1}, Email: "ada@example.com"}`.
+
 **Predict which of these compile:** `u.ID`, `u.Model.ID`, `u.Describe()`.
 
 ```text
@@ -181,11 +277,16 @@ u.Model.ID   = 1
 u.Describe() = Model(1)
 ```
 
-All three. The embedded type's fields and methods are **promoted** to the outer
-type, and the long form still works — promotion is a shorthand, not a merge.
+All three.
 
-This looks like inheritance. It is not, and the difference matters. Add a type
-that overrides the method:
+The embedded type's fields and methods are **promoted**: you can reach them
+directly on the outer type. The long form `u.Model.ID` still works, because
+promotion is a shortcut, not a merge.
+
+### Step 1: Override a method
+
+This looks like inheritance. Let's push on it. Here's a type that declares its
+own `Describe`:
 
 ```go
 type Admin struct {
@@ -196,24 +297,51 @@ type Admin struct {
 func (a Admin) Describe() string { return fmt.Sprintf("Admin(%d)", a.ID) }
 ```
 
+With `a := Admin{Model: Model{ID: 2}}`:
+
 ```text
 a.Describe()       = Admin(2)
 a.Model.Describe() = Model(2)
 ```
 
-`Admin.Describe` shadows the promoted one. But **if a method on `Model` called
-`Describe()`, it would call `Model`'s** — the inner type has no idea it has been
-embedded. There is no virtual dispatch, no `super`, no base class reaching into a
-subclass. When you want that, you use an interface, which is course 05.
+`Admin`'s own `Describe` wins, and `Model`'s is still there underneath. So far,
+it acts like an override.
 
-Use embedding for what it looks like: sharing a common set of fields, or
-borrowing an implementation. Use a named field (`Model Model`) when the
-relationship is "has a" rather than "is basically a".
+### Step 2: Call it from the inside
 
-### One prediction that matters later
+Now let's give `Model` a method that calls `Describe` itself:
 
-`User` has an embedded `Model` with two fields, plus its own `Email`. **How many
-fields does reflection see on `User`?** Run it:
+```go
+func (m Model) Summary() string { return "I am " + m.Describe() }
+```
+
+We call `a.Summary()` on our admin. An inheritance language would print
+`I am Admin(2)`. **What does Go print?**
+
+```text
+I am Model(2)
+```
+
+`Model`'s `Describe`, not `Admin`'s.
+
+Why?
+
+`Summary` belongs to `Model`, and its receiver is a `Model`. **The embedded type
+has no idea it's been embedded.** There's no base class reaching into a subclass,
+and no `super`. When you want one piece of code to call different behaviour for
+different types, you use an interface, and that's course 05.
+
+So use embedding for what it is: sharing a common set of fields, or borrowing an
+implementation. When the relationship is "has a" rather than "is basically a",
+use a named field instead (`Owner Model`).
+
+### Step 3: Ask reflection
+
+Here's a prediction that matters later. `User` embeds a `Model` with two fields,
+plus its own `Email`.
+
+**How many fields does Go see on `User` at runtime?** Let's ask it, using
+reflection (course 08). Don't worry about the syntax for now:
 
 ```go
 t := reflect.TypeOf(User{})
@@ -229,47 +357,130 @@ for f := range t.Fields() {
   Email (string) anonymous=false
 ```
 
-**Two, not three.** Promotion is a compile-time convenience; the runtime sees one
-field called `Model`, flagged `Anonymous`.
+**Two, not three.** Promotion is a convenience the compiler gives you. At
+runtime there's one field called `Model`, marked `Anonymous`, with its own
+fields inside it.
 
-That is a real design decision waiting for you in course 10. If someone embeds a
-`Model` with an `ID` field, is `ID` a column? Every ORM has to choose whether to
-walk into embedded structs, and now you know why the choice exists.
+That leaves the ORM a real decision, and course 10 makes it. If someone embeds a
+`Model` that holds `ID`, is `ID` a column? Something has to walk into the
+embedded struct to find out, and now you know why.
 
 ## Structs compare with ==
 
+Let's compare two columns:
+
 ```go
-a := User{Name: "Ada", Age: 36}
-b := User{Name: "Ada", Age: 36}
-fmt.Println(a == b)
+type Column struct {
+	Name string
+	Type string
+}
+
+func main() {
+	a := Column{Name: "email", Type: "text"}
+	b := Column{Name: "email", Type: "text"}
+	fmt.Println(a == b)
+
+	seen := map[Column]bool{a: true}
+	fmt.Println(seen[b])
+}
 ```
 
 ```text
 true
+true
 ```
 
-Field by field, no method to write. Comparable structs also work as **map keys**,
-which is worth remembering.
+Look at the results. `==` compares field by field, with no method to write. And
+because `Column` supports `==`, it also works as a **map key**.
 
-Now add a slice field and try again:
+Now let's add a slice field:
 
 ```go
+package main
+
+import "fmt"
+
 type Tagged struct {
 	Name string
 	Tags []string
+}
+
+func main() {
+	a := Tagged{Name: "Ada"}
+	b := Tagged{Name: "Ada"}
+	fmt.Println(a == b)
 }
 ```
 
 **Predict: runtime panic, or compile error?**
 
 ```text
-./main.go:6:9: invalid operation: x == y (struct containing []string cannot be compared)
+main.go:13:14: invalid operation: a == b (struct containing []string cannot be compared)
 ```
 
-Compile error — caught before you ship. A struct is comparable only if every
-field is, and slices, maps and functions are not. This is the same
-`comparable` constraint you will meet in course 06's generics, and the reason
-`registry` in course 11 keys its cache by `reflect.Type` rather than by a struct.
+A compile error, caught before you ship.
+
+Why?
+
+**A struct is comparable only if every one of its fields is.** Slices, maps and
+functions aren't, so a struct holding one isn't either. That's the same
+`comparable` constraint you'll meet in course 06, and it's why any map key has
+to be made of comparable parts.
+
+## What have we built?
+
+Let's take a step back. Every piece of this course is something the ORM's query
+builder relies on.
+
+| Piece | Job |
+|---|---|
+| struct | groups a query's state: table, conditions, limit |
+| value receiver | works on a copy; fine for small types that never change |
+| pointer receiver | changes the original; needed by anything that builds up state |
+| method returning the pointer | lets calls chain without losing anything |
+| embedding | shares fields and methods, without inheritance |
+
+And a chain of pointer methods looks like this:
+
+**`Select[User](db)` → `*SelectQuery[User]` → `.Where(...)` → same pointer → `.Limit(10)` → same pointer**
+
+Here are the real methods from pebble's `pkg/builder`:
+
+```go
+func (q *SelectQuery[T]) Where(condition Condition) *SelectQuery[T] {
+	q.where = append(q.where, condition)
+	return q
+}
+
+func (q *SelectQuery[T]) Limit(limit int) *SelectQuery[T] {
+	q.limit = &limit
+	return q
+}
+```
+
+It's the same shape as your `Query` fix: a pointer receiver that changes the
+query and returns it. Don't worry about the `[T]` yet; that's course 06.
+
+One important thing to remember: a pointer chain shares one object, so reusing a
+half-built query shares its state too. Let's build two queries from one start,
+using our pointer `Query`:
+
+```go
+adults := (&Query{table: "users"}).Where("age > 18")
+admins := adults.Where("admin = true")
+active := adults.Where("active = true")
+fmt.Println(admins.where)
+fmt.Println(active.where)
+```
+
+```text
+[age > 18 admin = true active = true]
+[age > 18 admin = true active = true]
+```
+
+`adults`, `admins` and `active` are all the same pointer, so every condition
+landed in one query. Pebble's builder works the same way, so start each query
+from its own `Select`.
 
 ## Build something
 
@@ -289,22 +500,48 @@ type Table struct {
 
 Write two methods and a test:
 
-- `AddColumn(name, typ string)` — appends a column
-- `ColumnNames() []string` — returns just the names
+- `AddColumn(name, typ string)` appends a column
+- `ColumnNames() []string` returns just the names, in order
 
-**Write the test first.** Add two columns, then assert `ColumnNames()` returns
-both. If your test reports zero columns after adding two, you have reproduced
-the bug from the top of this course — do not guess at the fix, read the receiver.
+**Write the test first.** Add two columns, then check that `ColumnNames()`
+returns both. If your test reports no columns after adding two, you've
+reproduced the bug from the top of this course. Don't guess at the fix: read the
+receiver.
 
 <details>
-<summary>Check yourself</summary>
+<summary>Compare with yours</summary>
+
+```go
+func TestColumnNames(t *testing.T) {
+	var users Table
+	users.AddColumn("id", "integer")
+	users.AddColumn("email", "text")
+	got := users.ColumnNames()
+	want := []string{"id", "email"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ColumnNames() = %q, want %q", got, want)
+	}
+}
+```
+
+If `AddColumn` has a value receiver, here's what you get:
+
+```text
+--- FAIL: TestColumnNames (0.00s)
+    table_test.go:15: ColumnNames() = [], want ["id" "email"]
+FAIL
+FAIL	example.com/greet	0.222s
+FAIL
+```
+
+It's `Counter.Inc` again. Here's the fix:
 
 ```go
 func (t *Table) AddColumn(name, typ string) {
 	t.Columns = append(t.Columns, Column{Name: name, Type: typ})
 }
 
-func (t Table) ColumnNames() []string {
+func (t *Table) ColumnNames() []string {
 	names := make([]string, 0, len(t.Columns))
 	for _, c := range t.Columns {
 		names = append(names, c.Name)
@@ -313,21 +550,38 @@ func (t Table) ColumnNames() []string {
 }
 ```
 
-`AddColumn` modifies, so it takes a pointer — rule 1, no choice. `ColumnNames`
-only reads, so a value receiver would work.
+```text
+ok  	example.com/greet	0.219s
+```
 
-By rule 3 you should still make them both pointers. Consistency matters more
-than the micro-optimisation, and the moment `Table` grows a mutex — which it
-does, in course 11 — the value receiver becomes an actual bug that `go vet`
-reports as *"passes lock by value"*.
+Let's understand what's happening:
 
-`make([]string, 0, len(t.Columns))` sets the capacity up front so `append` never
-has to reallocate. Course 02's slice internals, put to use.
+- `AddColumn` changes the table, so it takes a pointer. That's rule 1, with no
+  choice.
+- `ColumnNames` only reads, so a value receiver would work. By rule 3 it gets a
+  pointer anyway, to match. If `Table` ever gains a mutex, the way course 11's
+  registry guards its maps with one, a value receiver becomes the vet error you
+  saw earlier.
+- `make([]string, 0, len(t.Columns))` sets the capacity up front, so `append`
+  never has to grow the array. That's course 02's slice internals, put to use.
 
 </details>
 
+## A copy or the original
+
+Every surprise in this course came from one question: does this code have a copy,
+or the original?
+
+A value receiver gets a copy, so `Inc` counted nothing. A pointer receiver gets
+the original, so the query chain kept its conditions, and so did every query
+that reused it. An embedded `Model` keeps its own methods, which is why `Summary`
+never saw `Admin`.
+
+Before moving on, change the code. Mix a value and a pointer receiver on
+`Counter`, embed `*Model` instead of `Model`, add a map field to `Column` and
+compare two of them. Read every error you cause.
+
 ## Next
 
-Errors. Go has no exceptions — failure is a value you return, check, and wrap.
-It is the convention that shapes every function signature you will write from
-here on.
+Errors. Go has no exceptions: a failure is a value you return, check and wrap.
+It's the convention that shapes every function signature from here on.

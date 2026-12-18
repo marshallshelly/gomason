@@ -98,6 +98,64 @@ The ordering is deliberate: each language feature lands immediately before the
 chapter that needs it (generics before `Select[T]`, `sync.RWMutex` before the
 registry, reflection before the tag parser). Keep that property when editing.
 
+### Lesson voice
+
+Lessons teach the way a patient colleague explains something at a whiteboard:
+the reader feels the problem first, tries the obvious fix, watches it break,
+and only then meets the concept that solves it. Write every lesson in this
+voice. `06-generics.md` is the reference lesson. In the text, a lesson is a
+"course" ("course 02", "By the end of this course"), matching the site's
+"Course 02" labels and the "one course of stone at a time" line.
+
+**The arc.** Each lesson follows the same shape:
+
+1. **A scene.** Open with a situation the reader can picture, usually the ORM
+   they are building, ending on a question their current tools can't answer.
+2. **The obvious attempt.** Write the naive version, run it, and show the real
+   output where it breaks.
+3. **Why it breaks.** Ask "Why?" on its own line and answer it in a sentence or
+   two. Then push on the workaround until it plainly doesn't scale ("We could
+   write `FirstUser`. And `FirstPost`. How many models will you have?").
+4. **The concept, earned.** Name the feature only once the reader wants it
+   ("And that's where type parameters come in.").
+5. **Build it in steps.** `Step 1:`, `Step 2:` headings when assembling
+   something. Each step runs and shows its output.
+6. **What have we built?** A short table of each piece and its job, a flow
+   line (`Select[User](db) → *SelectQuery[User] → All(ctx) → []User`), then
+   the real pebble code it corresponds to.
+7. **The honest limits.** "One important thing to remember:" what the simple
+   version doesn't do, and what the real ORM does instead.
+8. **Build something**, a short closing paragraph, then **Next**.
+
+**Sentences and paragraphs.**
+
+- One idea per paragraph, one to three sentences. A one-line paragraph is the
+  right way to land a beat ("That isn't a scalable solution.").
+- First person plural and "let's": "Let's run it.", "Let's understand what's
+  happening." Talk to the reader, not about the topic.
+- Plain words. Define a term in one sentence the first time it appears. Put
+  off detail the reader doesn't need yet ("Don't worry about the syntax for
+  now.").
+- Bold the one sentence per section the reader should remember. One, not five.
+- No cleverness for its own sake and no wordplay headings. A heading says what
+  the section does: "Understanding the problem", "Step 2: Add a constraint".
+
+**Code and output.**
+
+- Every code block that runs is followed by its real output in a `text` block,
+  then a line reading it ("Look at the results."). Run every snippet on the
+  course's Go version before publishing; never type an error message from
+  memory.
+- After any block longer than a few lines, walk through it as a short bullet
+  list ("Let's understand what's happening:").
+- Predictions stay: ask "**Does this compile?**" before the output, so the
+  reader commits to an answer.
+- Exercises keep the `<details><summary>Compare with yours</summary>` form.
+
+**Accuracy.** Code shown as "the real ORM" must match the current pebble
+source (`pkg/builder`, `pkg/schema`, …), not an older version. Check it before
+editing a lesson that quotes it.
+
 ## Progress tracking
 
 ### Why TanStack DB and not plain localStorage

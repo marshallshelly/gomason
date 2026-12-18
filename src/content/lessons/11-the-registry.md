@@ -7,25 +7,57 @@ topics:
   - sync.RWMutex
   - package design
   - lazy initialisation
-minutes: 40
+minutes: 50
 draft: false
 ---
 
-Course 10 gave you a tag parser. Course 08 measured what it costs: around 500
-nanoseconds and 13 allocations to read one struct's tags. Every query would pay
-that.
+Imagine your ORM is serving real traffic.
 
-So you cache it. The package is about sixty lines and it has one hard
-requirement — every query, on every goroutine, reads from it at once.
+Every request runs a query, and every query starts the same way:
+`Select[User](db)` needs to know `User`'s table and columns. That means walking
+its fields and running course 10's parser over every tag.
 
-This course has a benchmark in the middle that contradicts what course 07 told
-you. Run it yourself.
+On every query. For a struct that never changes while the program runs.
 
-## The cheapest possible cache
+So you decide to parse each model once and keep the result. But hundreds of
+goroutines are asking for `User` at the same moment, and the first of them finds
+nothing cached yet.
 
-In your `greet` module:
+How do you parse each model exactly once, when everyone might ask at once?
+
+By the end of this course, you'll have built the ORM's registry, and you'll have
+seen a bug in it that the race detector can't find.
+
+## Understanding the problem
+
+Let's first measure what we'd be saving. Here's a small `parse` built on course
+10's `ParseTag`, and the cheapest possible cache next to it, in your `greet`
+module:
 
 ```go
+type TableMetadata struct {
+	Name    string
+	Columns []string
+}
+
+type User struct {
+	ID    int64  `po:"id,primaryKey,bigserial"`
+	Name  string `po:"name,varchar(200),notNull"`
+	Email string `po:"email,varchar(320),unique,notNull"`
+}
+
+func parse(t reflect.Type) (*TableMetadata, error) {
+	meta := &TableMetadata{Name: strings.ToLower(t.Name())}
+	for f := range t.Fields() {
+		tag, err := ParseTag(f.Tag.Get("po"))
+		if err != nil {
+			return nil, err
+		}
+		meta.Columns = append(meta.Columns, tag.Name)
+	}
+	return meta, nil
+}
+
 type Registry struct {
 	tables map[reflect.Type]*TableMetadata
 }
@@ -36,94 +68,221 @@ func (r *Registry) Get(t reflect.Type) (*TableMetadata, bool) {
 }
 ```
 
-A map from type to metadata. Course 08 already showed the payoff:
-
-```text
-BenchmarkParseUncached    507.3 ns/op   488 B/op   13 allocs/op
-BenchmarkParseCached       10.4 ns/op     0 B/op    0 allocs/op
-```
-
-Roughly fifty times faster and no garbage. That is the whole reason this package
-exists, and it is also the entire easy part.
-
-## Predict: which lock is faster?
-
-Course 07 said readers must not block each other or the lock becomes a
-bottleneck. So put the same map behind each kind of lock and race eleven
-goroutines at it:
+And two benchmarks, in the shape course 09 taught:
 
 ```go
-func (r *RW) Get(t reflect.Type) *meta { r.mu.RLock(); defer r.mu.RUnlock(); return r.m[t] }
-func (r *MU) Get(t reflect.Type) *meta { r.mu.Lock();  defer r.mu.Unlock();  return r.m[t] }
-```
+var sink *TableMetadata
 
-```bash
-go test -bench=MapLookup -benchmem -run=^$ .
-```
+func BenchmarkParseUncached(b *testing.B) {
+	t := reflect.TypeFor[User]()
+	for b.Loop() {
+		sink, _ = parse(t)
+	}
+}
 
-**Predict the gap before you run it.** Many readers, one map lookup each.
-
-```text
-BenchmarkRWMutex_MapLookup-11    98.14 ns/op
-BenchmarkMutex_MapLookup-11     100.7  ns/op
-```
-
-**Two and a half percent.** Not 10×, not 2× — nothing.
-
-The reason is that `RLock` is not free. It atomically increments a shared reader
-counter, and that counter lives on one cache line that every core has to fight
-over. A `Mutex` fights over one word too. When the work *inside* the lock is a
-single map lookup — about ten nanoseconds — the contention on the lock itself
-dominates completely, and both locks contend about equally.
-
-## When it does pay
-
-Change one thing: make the reader hold the lock longer. Same locks, a loop
-inside the critical section:
-
-```bash
-go test -bench=LongRead -benchmem -run=^$ .
-```
-
-```text
-BenchmarkRWMutex_LongRead-11    106.5 ns/op
-BenchmarkMutex_LongRead-11      206.1 ns/op
-```
-
-**1.93×.** Now the readers genuinely overlap, and `RWMutex` wins roughly in
-proportion to how long they hold it.
-
-So the rule is not "reads outnumber writes, therefore RWMutex". It is:
-
-> **`RWMutex` pays off in proportion to how long readers hold the lock.**
-> For a bare map lookup it is a wash. Reach for it when readers do real work.
-
-Which leaves an honest question about the ORM. Its hot path — `Get` by type — is
-a bare map lookup, so the `RWMutex` buys it almost nothing there. What justifies
-it is the *other* readers:
-
-```go
-func (r *Registry) GetAllTables() map[string]*schema.TableMetadata {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	tables := make(map[string]*schema.TableMetadata)
-	maps.Copy(tables, r.names)
-	return tables
+func BenchmarkParseCached(b *testing.B) {
+	t := reflect.TypeFor[User]()
+	m, _ := parse(t)
+	r := &Registry{tables: map[reflect.Type]*TableMetadata{t: m}}
+	for b.Loop() {
+		sink, _ = r.Get(t)
+	}
 }
 ```
 
-That copies the whole map under the read lock. The migration pipeline calls it,
-and it is exactly the long read the second benchmark describes. Course 07's claim
-was right about the ORM and wrong about the reason, and I would not have noticed
-without running it.
+Let's run them.
 
-## The bug in lazy initialisation
+```bash
+go test -bench=Parse -benchmem -run='^$' .
+```
 
-Query builders do not register models up front. They call `GetOrRegister`, which
-parses on first use:
+```text
+BenchmarkParseUncached-11    	  949777	      1214 ns/op	    1832 B/op	      42 allocs/op
+BenchmarkParseCached-11      	160490306	         7.529 ns/op	       0 B/op	       0 allocs/op
+```
+
+Look at the results.
+
+Parsing three fields costs over a microsecond and 42 allocations. The map lookup
+costs under eight nanoseconds and allocates nothing. Your numbers will differ;
+the gap won't.
+
+**That gap is the whole reason this package exists.**
+
+### The obvious attempt
+
+So let's cache on first use. If the type is in the map, return it. If not, parse
+it and store it:
 
 ```go
+func (r *Registry) GetOrRegister(t reflect.Type) *TableMetadata {
+	if m, ok := r.tables[t]; ok {
+		return m
+	}
+	m := &TableMetadata{Name: t.Name()}
+	r.tables[t] = m
+	return m
+}
+
+type User struct{ ID int64 }
+type Post struct{ ID int64 }
+
+func main() {
+	r := &Registry{tables: map[reflect.Type]*TableMetadata{}}
+	types := []reflect.Type{reflect.TypeFor[User](), reflect.TypeFor[Post]()}
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			r.GetOrRegister(types[i%2])
+		})
+	}
+	wg.Wait()
+	fmt.Println("done")
+}
+```
+
+A hundred goroutines, two models, like a server's first second of traffic.
+**Does this work?** Let's run it six times:
+
+```bash
+for i in 1 2 3 4 5 6; do go run . 2>&1 | head -1; done
+```
+
+```text
+done
+done
+fatal error: concurrent map read and map write
+fatal error: concurrent map read and map write
+fatal error: concurrent map writes
+fatal error: concurrent map read and map write
+```
+
+Look at the results. Twice it worked. Four times the program crashed.
+
+Why?
+
+A Go map isn't safe for one goroutine to write while another reads or writes it.
+Course 07 showed this, and the fix: a lock.
+
+So the cache needs a lock. The question is which one, and where to put it.
+
+## Step 1: Choose the lock
+
+Course 07 said to reach for `sync.RWMutex` when reads heavily outnumber writes.
+A registry is the extreme case: each model is written once, ever, and read on
+every query.
+
+So `RWMutex` should win easily. Let's check. Here's the same map behind each kind
+of lock:
+
+```go
+func (r *RW) Get(t reflect.Type) *meta { r.mu.RLock(); defer r.mu.RUnlock(); return r.m[t] }
+func (r *MU) Get(t reflect.Type) *meta { r.mu.Lock(); defer r.mu.Unlock(); return r.m[t] }
+```
+
+`data` is a one-entry map, and `key` is `reflect.TypeFor[User]()`. Each
+benchmark calls `Get` from every core at once with `b.RunParallel`:
+
+```go
+func BenchmarkRWMutex_MapLookup(b *testing.B) {
+	r := &RW{m: data}
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = r.Get(key)
+		}
+	})
+}
+```
+
+**How big is the gap?** Make a guess. Many readers, one map lookup each.
+
+```bash
+go test -bench=MapLookup -benchmem -run='^$' .
+```
+
+```text
+BenchmarkRWMutex_MapLookup-11    	11604012	       100.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMutex_MapLookup-11      	12485833	        96.68 ns/op	       0 B/op	       0 allocs/op
+```
+
+Look at the results. There's no gap. On this run the plain `Mutex` was slightly
+faster, and on the next run it may not be.
+
+Why?
+
+`RLock` isn't free. It atomically updates a shared reader count, and every core
+has to fight over the one cache line that count lives on. A `Mutex` fights over
+one word too. When the work inside the lock is a single map lookup, the fight for
+the lock is almost the whole cost, and both locks lose about equally.
+
+Let's change one thing: make each reader hold the lock longer. `GetLong` does the
+same lookup twenty times inside the critical section:
+
+```go
+func (r *RW) GetLong(t reflect.Type) (m *meta) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for range 20 {
+		m = r.m[t]
+	}
+	return m
+}
+```
+
+`MU` gets the same method with `Lock`.
+
+```text
+BenchmarkRWMutex_LongRead-11    	 8195431	       143.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMutex_LongRead-11      	 4705268	       256.0 ns/op	       0 B/op	       0 allocs/op
+```
+
+Now `RWMutex` is almost twice as fast. The readers genuinely overlap: while one
+holds the read lock, the others can hold it too.
+
+So the rule isn't "reads outnumber writes, therefore `RWMutex`". **`RWMutex` pays
+off in proportion to how long readers hold the lock.** For a bare map lookup it's
+a wash.
+
+That leaves an honest question about the ORM. Its hot path, a lookup by type, is
+exactly the bare map lookup that gains nothing. What earns the `RWMutex` is the
+other reader:
+
+```go
+func AllTables() map[string]*schema.TableMetadata {
+	mu.RLock()
+	defer mu.RUnlock()
+	return maps.Clone(names)
+}
+```
+
+That copies the whole map while holding the read lock. The migration pipeline
+calls it, and it's the long read the second benchmark measured. Course 07's
+advice was right for the ORM, just not for the reason you'd guess.
+
+## Step 2: Parse on first use
+
+Query builders don't register models up front. They ask for a model the first
+time a query needs it, and the registry parses it then. This is **lazy
+initialisation**: doing the work on first use instead of at startup.
+
+Here's the natural version. Read under `RLock`; on a miss, take the write lock
+and parse. To watch it, we count misses and parses, and make `parse` take two
+milliseconds:
+
+```go
+type Registry struct {
+	mu     sync.RWMutex
+	m      map[reflect.Type]*meta
+	misses atomic.Int64
+	parses atomic.Int64
+}
+
+func (r *Registry) parse(t reflect.Type) *meta {
+	r.parses.Add(1)
+	time.Sleep(2 * time.Millisecond) // parsing takes a while
+	return &meta{name: t.Name()}
+}
+
 func (r *Registry) GetOrRegister(t reflect.Type) *meta {
 	r.mu.RLock()
 	got, ok := r.m[t]
@@ -131,100 +290,217 @@ func (r *Registry) GetOrRegister(t reflect.Type) *meta {
 	if ok {
 		return got
 	}
+	r.misses.Add(1)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	m := parse(t)      // ~500ns, 13 allocations
+	m := r.parse(t)
 	r.m[t] = m
 	return m
 }
 ```
 
-Read under `RLock`, and on a miss take the write lock and parse. That looks
-correct and it is not.
+Now let's release 200 goroutines at the same type at once. A closed channel works
+as a starting gun: every goroutine waits on it, and `close` lets them all go.
 
-**Your turn.** Release 200 goroutines at the same type simultaneously, count how
-many parse, and count how many *distinct pointers* they get back. Use a channel
-as a start barrier so they all hit the read check together, and make `parse`
-sleep a couple of milliseconds so the window is visible.
+```go
+type User struct{ ID int64 }
 
-```text
-no inner check: 2 missed, 2 parses, 2 distinct pointers
-no inner check: 3 missed, 3 parses, 3 distinct pointers
-no inner check: 1 missed, 1 parses, 1 distinct pointers
+func main() {
+	r := &Registry{m: map[reflect.Type]*meta{}}
+	start := make(chan struct{})
+	got := make(chan *meta, 200)
+	var wg sync.WaitGroup
+	for range 200 {
+		wg.Go(func() {
+			<-start // wait until every goroutine is ready
+			got <- r.GetOrRegister(reflect.TypeFor[User]())
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(got)
+
+	distinct := map[*meta]bool{}
+	for m := range got {
+		distinct[m] = true
+	}
+	fmt.Printf("%d missed, %d parses, %d distinct pointers\n",
+		r.misses.Load(), r.parses.Load(), len(distinct))
+}
 ```
 
-Two things to notice.
+Let's understand what's happening:
 
-**Only one to three of 200 goroutines miss.** The window between `RUnlock` and
-`Lock` is a few nanoseconds wide. That is why this class of bug ships: it almost
-never happens, and when it does nothing fails loudly.
+- `misses` counts goroutines that found nothing under the read lock.
+- `parses` counts how often `parse` actually ran.
+- `distinct` collects every pointer the goroutines got back. If the registry
+  works, there's exactly one.
 
-**Each miss produces a distinct pointer.** That is the real damage. Two callers
-now hold different `*TableMetadata` for the same type, and the map keeps whichever
-wrote last. The loser is holding an orphan — and if anything ever mutates
-metadata after registration, those writes land somewhere nobody can read.
+**Does every goroutine get the same metadata?** Let's run it six times.
 
-Note what the race detector says about this: nothing. `go test -race` is clean.
-Every access is properly locked. This is a *logic* race, not a data race, and
-course 07's detector cannot see it.
+```text
+1 missed, 1 parses, 1 distinct pointers
+1 missed, 1 parses, 1 distinct pointers
+1 missed, 1 parses, 1 distinct pointers
+1 missed, 1 parses, 1 distinct pointers
+1 missed, 1 parses, 1 distinct pointers
+1 missed, 1 parses, 1 distinct pointers
+```
 
-### The second check
+It looks correct. Now let's run it six times under the race detector:
 
-The fix is to check again after acquiring the write lock:
+```bash
+go run -race .
+```
+
+```text
+1 missed, 1 parses, 1 distinct pointers
+5 missed, 5 parses, 5 distinct pointers
+2 missed, 2 parses, 2 distinct pointers
+3 missed, 3 parses, 3 distinct pointers
+2 missed, 2 parses, 2 distinct pointers
+2 missed, 2 parses, 2 distinct pointers
+```
+
+Look at the results.
+
+The race detector printed no warning. But five of the six runs parsed `User` more
+than once, and handed back more than one pointer.
+
+Why?
+
+There's a gap between `RUnlock` and `Lock`. Two goroutines can both miss under the
+read lock, then queue up for the write lock. The first parses and stores its
+result. The second gets the lock next, and it never looks at the map again: it
+parses too, and overwrites the first.
+
+Every access is properly locked, which is why `-race` is silent. **This is a logic
+race, not a data race, and the race detector can't see it.** It only changed the
+timing enough to make the bug show up.
+
+The extra parse isn't the real damage. The extra pointers are. Two callers now
+hold different metadata for the same type, and the map keeps whichever was
+written last.
+
+### Hold the window open
+
+The gap is a few nanoseconds wide, which is why this kind of bug ships. Let's make
+it impossible to miss. Add one line after the miss, as if the scheduler paused
+the goroutine right there:
+
+```go
+	r.misses.Add(1)
+	time.Sleep(time.Millisecond) // hold the window open
+```
+
+```text
+200 missed, 200 parses, 200 distinct pointers
+```
+
+Every goroutine missed, and every goroutine parsed. Two hundred different
+pointers for one type.
+
+## Step 3: Check again under the write lock
+
+The fix is one more lookup, after the write lock is held:
 
 ```go
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if got, ok := r.m[t]; ok {   // someone registered while we waited
+	if got, ok := r.m[t]; ok { // someone registered while we waited
 		return got
 	}
-	m := parse(t)
+	m := r.parse(t)
 ```
+
+Let's run it with the window still held open, and then under `-race`:
 
 ```text
-inner check: 2 missed, 1 parses, 1 distinct pointers
+200 missed, 1 parses, 1 distinct pointers
+200 missed, 1 parses, 1 distinct pointers
 ```
 
-Read that line carefully — **two goroutines got past the read check, and only one
-parsed.** The second acquired the write lock, found the entry the first had just
-written, and returned it. One pointer, one parse.
+Look at the results. All 200 goroutines got past the read check, and only one
+parsed. Each of the other 199 took the write lock, found the entry the first one
+had stored, and returned it.
 
-This is **double-checked locking**, and it is one of the few places the pattern
-is both correct and necessary in Go. The cheap read handles the 99.99% case; the
-second check handles the rest.
+This is **double-checked locking**: a cheap check without the exclusive lock, and
+a second check with it. **The first check makes the common case fast; the second
+makes it correct.** In Go it's one of the few places the pattern is both correct
+and necessary.
 
-## Predict: key by name or by type?
+## Step 4: Key by type, not by name
 
-Two packages in one codebase, each with a `User`:
+One more decision: what's the map's key?
+
+A string looks simpler than a `reflect.Type`. Let's see what happens with two
+packages in one codebase, each with its own `User`:
 
 ```go
-package admin;   type User struct { ID, Email string }
-package billing; type User struct { ID, StripeID string }
+// admin/user.go
+package admin
+
+type User struct{ ID, Email string }
+
+// billing/user.go
+package billing
+
+type User struct{ ID, StripeID string }
 ```
 
-**What does `reflect.Type.Name()` return for each, and what happens to a
-`map[string]` keyed by it?**
+```go
+func main() {
+	a := reflect.TypeFor[admin.User]()
+	b := reflect.TypeFor[billing.User]()
+	fmt.Printf("%-13s Name()=%q String()=%q\n", "admin.User", a.Name(), a.String())
+	fmt.Printf("%-13s Name()=%q String()=%q\n", "billing.User", b.Name(), b.String())
+
+	byName := map[string]string{}
+	byType := map[reflect.Type]string{}
+	for _, t := range []reflect.Type{a, b} {
+		byName[t.Name()] = t.String()
+		byType[t] = t.String()
+	}
+	fmt.Println("keyed by Name():", len(byName), "entries for 2 models")
+	fmt.Println("keyed by Type:  ", len(byType), "entries for 2 models")
+}
+```
+
+**How many entries does each map hold?**
 
 ```text
-admin.User   Name()="User"  String()="admin.User"
-billing.User Name()="User"  String()="billing.User"
-same Name()?        true
-same reflect.Type?  false
-
-map[string] keyed by Name() holds 1 entries for 2 models
-map[reflect.Type]  holds 2 entries for 2 models
+admin.User    Name()="User" String()="admin.User"
+billing.User  Name()="User" String()="billing.User"
+keyed by Name(): 1 entries for 2 models
+keyed by Type:   2 entries for 2 models
 ```
 
-`Name()` is the bare identifier, so both are `"User"` and the name-keyed map
-**silently collapses two models into one**. `reflect.Type` is identity — it
-carries the package — so it never collides. That is why the cache is keyed by
-type, and it is course 08's `Type` versus `Kind` distinction cashing out: you
-want identity here, not shape.
+Look at the results.
 
-## What you just built
+`Name()` is the bare identifier, so both types are `"User"`, and the name-keyed
+map silently merges two models into one. A `reflect.Type` is the type's identity,
+package included, so two different types never collide.
 
-The real registry, with everything above in it:
+**Key a cache by what something is, not by what it's called.** That's course 08's
+`Type` versus `Kind` distinction paying off: here you want identity, not shape.
+
+## What have we built?
+
+Let's take a step back. Each step added one piece of the registry.
+
+| Piece | Job |
+|---|---|
+| map keyed by `reflect.Type` | parse each model once, and never mix up two models with one name |
+| `sync.RWMutex` | lets many readers in at once, so a long read like `AllTables` doesn't block queries |
+| read check under `RLock` | the fast path every query takes after the first |
+| second check under `Lock` | makes sure only one goroutine ever parses a type |
+
+And the flow looks like this:
+
+**`Select[User](db)` → `tableOf[User]()` → `registry.GetOrRegister((*User)(nil))` → read check hits → `*schema.TableMetadata`**
+
+Here's the real registry, from pebble's `pkg/registry`:
 
 ```go
 var (
@@ -233,27 +509,78 @@ var (
 	names  = map[string]*schema.TableMetadata{}
 )
 
-func GetOrRegister(model any) (*schema.TableMetadata, error)
+// GetOrRegister returns model's metadata, parsing it on first use.
+func GetOrRegister(model any) (*schema.TableMetadata, error) {
+	t := structType(reflect.TypeOf(model))
+	mu.RLock()
+	table, ok := tables[t]
+	mu.RUnlock()
+	if ok {
+		return table, nil
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if table, ok := tables[t]; ok {
+		return table, nil
+	}
+	table, err := schema.Parse(t)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse model %s: %w", t.Name(), err)
+	}
+	tables[t] = table
+	names[table.Name] = table
+	return table, nil
+}
 ```
 
-There is no `Registry` type. Every query builder used the one global registry,
-so a type with a constructor only added a step; package functions over one
-mutex-guarded pair of maps say the same thing with less to explain.
+It's the same shape as yours, double check included. A few things to notice:
 
-**Two maps, deliberately.** `tables` is keyed by `reflect.Type` for the query
-builders, which always have a `T`. `names` is keyed by table name for the
-migration pipeline, which reads SQL and only has a string. The second map has
-the collision you just measured — two models that resolve to the same table name
-would overwrite each other — and the ORM does not guard it, on the grounds that
-two tables with one name is already broken.
+- **There's no `Registry` type.** Every query builder used the one global
+  registry, so a type with a constructor only added a step. Package functions
+  over one mutex-guarded pair of maps say the same thing with less to explain.
+- **`schema.Parse` has no cache of its own.** The registry is the cache. Parse
+  always parses.
+- **Two maps, deliberately.** `tables` is keyed by type, for the query builders,
+  which always have a `T`. `names` is keyed by table name, for the migration
+  pipeline, which reads SQL and only has a string.
+- `structType` unwraps pointers, so `User{}`, `&User{}` and `(*User)(nil)` all
+  find the same entry.
 
-The lock ratio is the giveaway about what this package is for: **four `RLock`
-sites to three `Lock` sites**, and the read path is the one every query takes. Writes happen once per model, ever. Reads happen
-on every query, forever.
+The query builders call it through one small helper in `pkg/builder/db.go`:
+
+```go
+func tableOf[T any]() *schema.TableMetadata {
+	// A nil *T: boxing a T value would copy the whole struct on every query.
+	table, _ := registry.GetOrRegister((*T)(nil))
+	return table
+}
+```
+
+Course 06's type parameter becomes course 08's `reflect.Type` right here. Passing
+a nil `*T` instead of a `T` value means a query on a wide struct copies nothing.
+
+The rest of the package is small. `Get` and `GetByName` are reads. `AllTables`
+copies the name map for the migration pipeline. `RegisterMetadata` stores tables
+that the CLI built from source files without a Go type (course 14), and `Clear`
+empties both maps for tests. That's four read locks and three write locks, and the
+read path is the one every query takes.
+
+One important thing to remember: the name map can still collide.
+
+Step 4 showed what a name-keyed map does with two models called `User`. The
+`tables` map is safe from that. But both models resolve to the table name `user`,
+and `names[table.Name] = table` simply replaces the first with the second. After
+registering both, `GetByName("user")` returns billing's `User`, and `AllTables`
+holds one table, not two.
+
+The ORM doesn't guard against it, on the grounds that two models claiming one
+table are already broken. The fix is on your side: give each model its own table
+name.
 
 ## Build something
 
-Turn course 10's parser into a registry.
+Turn course 10's parser into a registry of your own:
 
 ```go
 func NewRegistry() *Registry
@@ -262,24 +589,40 @@ func (r *Registry) GetByName(name string) (*TableMetadata, error)
 ```
 
 `GetOrRegister` takes `any`, so unwrap pointers and reject a non-struct with an
-error rather than a panic — course 08's `Kind` loop. Then write two tests:
+error rather than a panic, using course 08's `Kind` loop. Keep both maps. Then
+write two tests:
 
 1. **One parse under contention.** Count parses with an `atomic.Int64`, release
-   100 goroutines at the same type, assert the count is exactly 1.
-2. **Distinct pointers.** Collect what every goroutine got back and assert there
-   is exactly one unique pointer.
-
-Then write the version *without* the inner check and run the tests repeatedly.
-Be ready for an uncomfortable result.
+   100 goroutines at the same type, and assert the count is exactly 1.
+2. **One pointer.** Collect what every goroutine got back, and assert there's
+   exactly one distinct pointer.
 
 ```bash
 go test -race ./...
 ```
 
+Then delete the second check and run the tests twenty times, with and without
+`-race`. Be ready for an uncomfortable result.
+
 <details>
-<summary>Check yourself</summary>
+<summary>Compare with yours</summary>
 
 ```go
+var parses atomic.Int64 // counts parse calls, for the tests
+
+type Registry struct {
+	mu     sync.RWMutex
+	tables map[reflect.Type]*TableMetadata
+	names  map[string]*TableMetadata
+}
+
+func NewRegistry() *Registry {
+	return &Registry{
+		tables: map[reflect.Type]*TableMetadata{},
+		names:  map[string]*TableMetadata{},
+	}
+}
+
 func (r *Registry) GetOrRegister(model any) (*TableMetadata, error) {
 	t := reflect.TypeOf(model)
 	for t != nil && t.Kind() == reflect.Pointer {
@@ -301,8 +644,7 @@ func (r *Registry) GetOrRegister(model any) (*TableMetadata, error) {
 	if got, ok := r.tables[t]; ok {
 		return got, nil
 	}
-
-	meta, err := r.parser.Parse(t)
+	meta, err := parse(t)
 	if err != nil {
 		return nil, err
 	}
@@ -310,42 +652,114 @@ func (r *Registry) GetOrRegister(model any) (*TableMetadata, error) {
 	r.names[meta.Name] = meta
 	return meta, nil
 }
+
+func (r *Registry) GetByName(name string) (*TableMetadata, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	meta, ok := r.names[name]
+	if !ok {
+		return nil, fmt.Errorf("registry: no table %q", name)
+	}
+	return meta, nil
+}
 ```
 
-**The validation happens before any lock.** Unwrapping a pointer and checking
-`Kind` needs no lock, and doing it first keeps the critical sections as short as
-the benchmark says they should be.
+`parse` is the one from the start of this course, with `parses.Add(1)` as its
+first line. Here's what the validation does with things that aren't structs:
 
-**`parse` runs while holding the write lock.** That is 500 nanoseconds of
-exclusive access, which feels wrong until you count how often it happens: once
-per model. Parsing outside the lock and then taking it would mean two goroutines
-could both parse — the same wasted work, plus more code.
+```go
+r := NewRegistry()
+_, err := r.GetOrRegister(42)
+fmt.Println(err)
+_, err = r.GetOrRegister((*int)(nil))
+fmt.Println(err)
+_, err = r.GetOrRegister(nil)
+fmt.Println(err)
+```
 
-**The error return is why this is not `sync.Once` per type.** `Once` cannot fail,
-so a parse error would have to be stored and replayed, and you would be writing
-this anyway with worse ergonomics.
+```text
+registry: want a struct, got int
+registry: want a struct, got int
+registry: want a struct, got <nil>
+```
 
-**Both tests pass most of the time against the broken version.** With the inner
-check removed, I measured the bug surfacing in **1 run out of 12**, and adding a
-two-millisecond sleep inside `parse` to widen the window only moved it to 1 in 8.
-The parse count and the pointer count also move together — 2 parses always meant
-2 pointers — so neither assertion is more sensitive than the other.
+And the tests pass:
 
-That is the real lesson of this section, and it is not a comfortable one. You
-cannot test your way to confidence about this bug. A hundred goroutines released
-at once still mostly serialise, because the first one through finishes before the
-scheduler has run the rest, and no amount of sleeping fixes that reliably.
+```text
+$ go test -race -count=1 ./...
+ok  	m	1.122s
+```
 
-Keep both tests — they document the invariant and they will occasionally catch a
-regression. But the reason to write the second check is that it is *correct*, not
-that a test demanded it. This is the category of bug you prevent by reasoning
-about the window, and the only tool that helps afterwards is the
-`goroutineleak`-style profile or a reader who knows the pattern.
+Now the broken version, without the second check, twenty runs each:
+
+```bash
+for i in $(seq 20); do go test -count=1 . >/dev/null 2>&1 && echo pass || echo FAIL; done | sort | uniq -c
+for i in $(seq 20); do go test -race -count=1 . >/dev/null 2>&1 && echo pass || echo FAIL; done | sort | uniq -c
+```
+
+```text
+  20 pass
+  15 FAIL
+   5 pass
+```
+
+And here's one of the failures:
+
+```text
+--- FAIL: TestOneParseUnderContention (0.00s)
+    registry_test.go:43: parsed 2 times, want 1
+--- FAIL: TestOnePointer (0.00s)
+    registry_test.go:50: got 2 distinct pointers, want 1
+FAIL
+```
+
+Let's understand what's happening:
+
+- **The validation happens before any lock.** Unwrapping a pointer and checking
+  `Kind` touch no shared state, and doing them first keeps the critical sections
+  as short as step 1 says they should be.
+- **`parse` runs while holding the write lock.** That's a microsecond of exclusive
+  access, which feels wrong until you count how often it happens: once per model.
+  Parsing outside the lock would let two goroutines parse the same type, which is
+  the bug we just fixed.
+- **The error return is why this isn't a `sync.Once` per type.** A `Once` can't
+  fail, so you'd have to store the parse error and replay it, and you'd end up
+  writing this anyway.
+- **Without `-race`, the broken version passed all twenty runs.** With it, it
+  failed fifteen, and the race detector still reported no data race. It only
+  slowed things down enough for the window to open. On another machine the counts
+  will be different.
+
+That's the uncomfortable part. **You can't test your way to confidence about this
+bug.** A hundred goroutines released at once still mostly run one after another,
+because the first one through finishes before the scheduler gets to the rest.
+
+Keep both tests. They document the invariant, and they'll sometimes catch a
+regression. But the reason to write the second check is that it's *correct*, not
+that a test demanded it. You prevent this kind of bug by reasoning about the
+window, and by reviewers who know the pattern.
 
 </details>
 
+## A cache is a promise
+
+When you first see a registry, it looks like the easiest code in the ORM: a map
+and a lock.
+
+But we got there one step at a time. We measured why it's worth having. We
+crashed a plain map, picked a lock and found it mattered less than course 07
+suggested, then found a bug that every test and the race detector missed. And we
+learned why the key is a type, not a name.
+
+The promise a cache makes is that everyone sees the same thing. The second check
+is what keeps it.
+
+Before moving on, delete the second check from your registry again and run your
+tests under `-race` until one fails. Then put it back and run them until you
+believe it.
+
 ## Next
 
-The query builder. You have metadata keyed by type and a generic entry point
-from course 06 — next they meet, and `Select[User](qb)` starts producing real
-SQL with real placeholders.
+The query builder. You have metadata keyed by type, and a generic entry point
+from course 06. Next they meet, and `Select[User]` starts producing real SQL
+with real placeholders.
